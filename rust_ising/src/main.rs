@@ -1,12 +1,21 @@
+/* modules */
 mod ising;
 mod ising_io;
 mod anneal;
-mod greedy;
+mod loc_and_glob_min_searcher;
+mod cluster_weights;
+
+/* our imports */
 use crate::ising_io::*;
 use crate::ising::*;
-use clap::{Parser,Subcommand,ArgAction};
+use crate::cluster_weights::init_integral_weights;
+
+/* std */
 use std::path::PathBuf;
+
+/* other */
 use anyhow::{Result, ensure};
+use clap::{Parser,Subcommand,ArgAction};
 
 #[derive(Parser)]
 #[command(about = "Implementation of High Temperature Simulated \
@@ -100,7 +109,7 @@ enum Mode{
     inner_sweeps:usize,
     #[arg(short='r', long="human_readable", action=ArgAction::SetTrue)]
     human_readable:bool,
-    #[arg(short='l', long="append local minimum approx",
+    #[arg(short='l', long="append_local_minimum_approx",
       action=ArgAction::SetTrue)]
     loc_min_approx:bool,
     #[arg(long="retries", default_value="5")]
@@ -109,6 +118,11 @@ enum Mode{
     loc_min_recursive:bool,
     #[arg(short='w', long="modify_input_file", action=ArgAction::SetTrue)]
     modify_input_file:bool,
+    #[arg(short = 'p', long ="brute_force", action=ArgAction::SetTrue)]
+    brute_force:bool,
+    #[arg(short = 'a', long ="return all local minima", 
+      action=ArgAction::SetTrue)]
+    all:bool,
   },
   #[command(about="Generate Ising Files according to Specifications")]
   GenFile{ 
@@ -195,13 +209,18 @@ fn run_mode<I:Ising + std::fmt::Debug>(args: Args) -> Result<()>{
           temperature = temperature_from_file;
         }
       }
-      let perturbation_result = high_conv_output(temperature, 
+      let ground_state = ground_state_opt.expect("main.rs: \
+        cannot do high temperature perturbation computations without \
+        ground state approximation. Consider running ground_state_approx \
+        with the -w flag");
+      init_integral_weights(ising_model.dim());
+      let rate = high_conv_output(temperature, 
         human_readable, 
-        ground_state_opt.as_ref(),
+        &ground_state,
         &mut ising_model);
       if compute_approx_hitting_time{
-        compute_hitting_time_output_high_t(human_readable, percent_opt,
-          perturbation_result, &mut ising_model)?;
+        compute_hitting_time_output(human_readable, percent_opt,
+          1.0-rate, &mut ising_model)?;
       }
     }
     Mode::GroundStateApprox{
@@ -212,8 +231,11 @@ fn run_mode<I:Ising + std::fmt::Debug>(args: Args) -> Result<()>{
       modify_input_file,
       loc_min_retries,
       loc_min_recursive,
+      brute_force,
+      all,
     } => {
-      greedy_approx_output(inner_sweeps,
+      if !brute_force && !all{
+        greedy_approx_output(inner_sweeps,
         outer_sweeps,
         human_readable,
         loc_min_approx,
@@ -222,6 +244,22 @@ fn run_mode<I:Ising + std::fmt::Debug>(args: Args) -> Result<()>{
         loc_min_recursive,
         &mut ising_model,
         args.input_file)?;
+      }
+      else {
+        if !all {
+        brute_force_output(
+          human_readable,
+          modify_input_file,
+          &mut ising_model,
+          args.input_file)?;
+        } else {
+        all_local_min_output(
+          human_readable,
+          modify_input_file,
+          &mut ising_model,
+          args.input_file)?;
+        }
+      }
     },
 
     Mode::GenFile{
@@ -235,26 +273,33 @@ fn run_mode<I:Ising + std::fmt::Debug>(args: Args) -> Result<()>{
     },
   Mode::LowConv{temperature_override,
   percent_opt, compute_approx_hitting_time, human_readable} => {
+    let local_minima = read_all_loc_min(args.input_file, &ising_model)?;
+    let global_minimum = ground_state_opt.expect("main.rs: \
+      cannot run low temperature convergence without a global \
+      minima");
     let temperature = temperature_override.unwrap_or(temperature_from_file);
     let perturbation = low_conv_output(temperature, human_readable,
-      local_state_opt.as_ref(), &mut ising_model)?;
+      &global_minimum, &local_minima, &mut ising_model)?;
     if compute_approx_hitting_time {
-      compute_hitting_time_output_low_mid_t(human_readable,
+      compute_hitting_time_output(human_readable,
         percent_opt, perturbation, &mut ising_model)?;
       }
     },
   Mode::AsymptoticMatch{temperature_override,
   percent_opt, compute_approx_hitting_time, human_readable} => {
   let temperature = temperature_override.unwrap_or(temperature_from_file);
+  let local_minima = read_all_loc_min(args.input_file, &ising_model)?;
+  init_integral_weights(ising_model.dim());
   let perturbation = asymptotic_match_output(
     temperature,
     human_readable,
     local_state_opt.as_ref(),
+    &local_minima,
     ground_state_opt.as_ref(),
     &mut ising_model
   )?;
   if compute_approx_hitting_time{
-    compute_hitting_time_output_low_mid_t(human_readable, 
+    compute_hitting_time_output(human_readable, 
       percent_opt, perturbation, &mut ising_model)?;
       }
     },

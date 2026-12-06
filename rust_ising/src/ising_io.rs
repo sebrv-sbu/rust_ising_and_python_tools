@@ -1,7 +1,7 @@
 /* our import */
 use crate::ising::*;
 use crate::anneal::*;
-use crate::greedy::*;
+use crate::loc_and_glob_min_searcher::*;
 
 /* std */
 use std::io::{BufReader, BufRead, Write, BufWriter, Seek, SeekFrom};
@@ -169,6 +169,28 @@ fn find_section<R:BufRead + Seek>(
   }
 }
 
+fn collect_lines<R>(reader:&mut R, what:&str, separator:&str)->
+Result<Vec<String>>
+where 
+  R:BufRead,
+{
+  let mut values = Vec::new();
+  let mut line = String::new();
+  loop{
+    line.clear();
+    let n = reader.read_line(&mut line)
+      .with_context(||format!("ising_io.rs: error reading {what}"))?;
+    if n == 0 || line.trim() == separator {
+      break;
+    }
+    if line.trim().is_empty(){
+      break;
+    }
+    values.push(line.trim().to_string());
+  }
+  Ok(values)
+}
+
 fn parse_line<T, R>(reader: &mut R, what:&str)->Result<Vec<T>>
 where
   R:BufRead,
@@ -199,6 +221,7 @@ where
     .with_context(|| format!("ising_io.rs: missing {what}"))?;
   Ok(l[0].clone())
 }
+
 fn read_weights<I, R>(reader: &mut R, ising_instance:&I)
   -> Result<Vec<f64>>
 where 
@@ -283,11 +306,14 @@ Result<Option<Vec<StartingConfig>>>
   Ok(Some(starting_configs_base))
 }
 
-fn hex_string_to_bitvec(hex_string: &Vec<String>, length:usize)->Result<BitVec>{
+fn hex_string_to_bitvec<S: AsRef<str> + std::fmt::Debug>(
+  hex_string: &[S], 
+  length:usize
+ )->Result<BitVec>{
   let bytes: Vec<u8> = hex_string
-    .into_iter()
+    .iter()
     .map(|tok| {
-      u8::from_str_radix(tok, 16)
+      u8::from_str_radix(tok.as_ref(), 16)
       .with_context(|| format!("ising_io.rs: hex_string_to_bitvec: \
             invalid hex byte {tok:?}"))
     })
@@ -454,11 +480,47 @@ Result<(I, f64, Option<BitVec>, Option<BitVec>)>
   ising_instance.init_cost();
   Ok((ising_instance, temp, ground_state_approx, loc_min_approx))
 }
-
+pub fn read_all_loc_min<I:Ising>(path:impl AsRef<Path>, ising:&I)
+-> Result<Vec<BitVec>>{
+  let file = File::open(path)?;
+  let mut reader = BufReader::new(file);
+  ensure!(find_section(&mut reader, "$all_local_minima")?,
+    "ising_io.rs: could not find $all_local_minima");
+  let local_minima:Vec<BitVec> = collect_lines(&mut reader, 
+    "all local minima",
+    "$")?
+    .iter()
+    .map(|s| {
+      hex_string_to_bitvec(&s.split_whitespace().collect::<Vec<_>>(), 
+        ising.n_points())
+    })
+  .collect::<Result<_>>()?;
+  Ok(local_minima)
+}
 fn usize_to_config(uvec:Vec<usize>, n_points:usize)->BitVec{
     let mut bit_vec = BitVec::from_vec(uvec);
     bit_vec.truncate(n_points);
     bit_vec
+}
+
+pub fn append_section_if_missing(
+    path: impl AsRef<Path>,
+    section_header: &str,
+    section_value: &str,
+) -> Result<()> {
+    let path = path.as_ref();
+    let file = File::open(path)
+        .context("ising_io.rs: could not open input file")?;
+
+    let mut reader = BufReader::new(file);
+
+    if find_section(&mut reader, section_header)
+        .context("could not read through file")?
+    {
+        return Ok(());
+    }
+
+    append_section(path, section_header, section_value)
 }
 
 pub fn append_section(
@@ -726,47 +788,55 @@ pub fn infinite_temperature_option<I:Ising>(
 }
 
 pub fn high_conv_output<I:Ising>(temperature:f64, human_readable:bool,
-  ground_state_opt:Option<&BitVec>, ising_model:&mut I) -> (bool, f64){
-  let (sign, log_sum) = high_temp_theoretical_perturbation_naive(
+  ground_state:&BitVec, ising_model:&mut I) -> f64{
+  let lambda_max_approx = high_temp_theoretical_rate(
     ising_model,
-    ground_state_opt,
+    ground_state,
     temperature);
     if human_readable{
-        println!("log2 absolute perturbation:{}", log_sum);
-        println!("sign:{}", if sign {"-"} else {"+"});
+        println!("lambda_max: {}", lambda_max_approx);
       } else {
-        println!("{}, {}", log_sum, if sign {"-"} else {"+"});
+        println!("{}", lambda_max_approx);
       }
-    (sign, log_sum)
+    lambda_max_approx
 }
 
 pub fn low_conv_output<I:Ising>(
   temperature:f64,
   human_readable:bool,
-  local_min_approx_opt:Option<&BitVec>,
+  global_minimum:&BitVec,
+  local_minima:&[BitVec],
   ising_model: &mut I) -> Result<f64>{
-  let local_min_approx = local_min_approx_opt.context(LOCAL_MIN_MISSING_ERR)?;
-  let perturbation = ising_model.low_temp_pert(local_min_approx, temperature);
+  let perturbation = ising_model.low_temp_pert(
+    global_minimum,
+    local_minima,
+    temperature
+  )?;
   if human_readable{
-    println!("low temperature perturbation: {}", perturbation)
+    println!("low temperature perturbation center: {}", perturbation.center);
+    println!("low temperature lower bound: {}", perturbation.lower_bound);
+    println!("low temperature upper bound: {}", perturbation.upper_bound);
   }
   else {
-    println!("{}", perturbation);
+    println!("{}\t {}\t {}", perturbation.center,
+      perturbation.lower_bound, perturbation.upper_bound);
   }
-  Ok(perturbation)
+  Ok(perturbation.center)
 }
 
 pub fn asymptotic_match_output<I:Ising>(
   temperature:f64,
   human_readable:bool,
-  local_min_approx_opt:Option<&BitVec>,
+  second_best_opt:Option<&BitVec>,
+  local_minima:&[BitVec],
   ground_state_approx_opt:Option<&BitVec>,
   ising_model:&mut I) -> Result<f64>{
-  let local_min_approx = local_min_approx_opt.context(LOCAL_MIN_MISSING_ERR)?;
+  let second_best = second_best_opt.context(LOCAL_MIN_MISSING_ERR)?;
   let ground_state_approx = ground_state_approx_opt
     .context(GLOBAL_MIN_MISSING_ERR)?;
-  let perturbation = asymptotic_matching(ising_model,
-    local_min_approx, ground_state_approx, temperature);
+  let perturbation = asymptotic_matching(
+    ising_model, second_best,
+    local_minima, ground_state_approx, temperature)?;
   if human_readable{
     println!("asymptotic match: {}", perturbation);
   } else {
@@ -775,7 +845,7 @@ pub fn asymptotic_match_output<I:Ising>(
   Ok(1.0-perturbation)
 }
 
-pub fn compute_hitting_time_output_high_t<I:Ising>(
+pub fn compute_hitting_time_output_from_log<I:Ising>(
   human_readable:bool,
   percent_opt:Option<f64>,
   perturbation_result:(bool, f64),
@@ -792,18 +862,130 @@ pub fn compute_hitting_time_output_high_t<I:Ising>(
   Ok(())
 }
 
-pub fn compute_hitting_time_output_low_mid_t<I:Ising>(
+pub fn compute_hitting_time_output<I:Ising>(
   human_readable:bool,
   percent_opt:Option<f64>,
   perturbation:f64,
   ising_model: &mut I) -> Result<()>{
   let percent = percent_opt.unwrap_or(0.25);
-  let steps = approx_num_steps_for_percent(ising_model, percent,
-    None, Some(perturbation), None)?;
+  let steps = approx_num_steps_for_percent(percent,Some(perturbation))?;
   if human_readable {
     println!("Takes ~ {steps} steps to have {percent} \
       probability of hitting");
   } else { println!("{}, {}", steps, percent); }
+  Ok(())
+}
+
+pub fn brute_force_output<I:Ising>(
+  human_readable:bool,
+  modify_input_file:bool,
+  ising_model:&mut I,
+  input_file:PathBuf) -> Result<()>{
+  if human_readable && modify_input_file {
+  bail!("ising_io.rs: brute_force_output: human_readable and \
+      modify_input_files cannot both be set.");
+    }
+  let (best,local) = precise_loc_and_glob_min(ising_model)?;
+  if human_readable{
+    println!("Brute Force algorithm found the following global minimum \
+      configuration:");
+    println!("{}",
+      best.iter()
+        .by_vals()
+        .map(|spin| if !spin {"-1"} else {"+1"})
+        .collect::<Vec<_>>()
+        .join(" ")
+    );
+    println!("Brute Force algorithm found the following local minimum \
+      configuration:");
+    println!("{}",
+      local.iter()
+        .by_vals()
+        .map(|spin| if !spin {"-1"} else {"+1"})
+        .collect::<Vec<_>>()
+        .join(" ")
+    );
+    return Ok(());
+  }
+  let ground_string: String = bitvec_to_hex_string(&best);
+  let local_string: String = bitvec_to_hex_string(&local);
+  if !modify_input_file{
+    println!("{}", ground_string);
+    println!("{}", local_string);
+  }
+  if modify_input_file{
+    append_section(
+      &input_file, "$ground_state_approx", &ground_string
+    )?;
+    append_section(
+      &input_file, "$local_min_approx", &local_string
+    )?;
+  }
+  Ok(())
+}
+
+pub fn all_local_min_output<I:Ising>(
+  human_readable:bool,
+  modify_input_file:bool,
+  ising_model:&mut I,
+  input_file:PathBuf) -> Result<()>{
+  if human_readable && modify_input_file {
+  bail!("ising_io.rs: all_local_min_output: human_readable and \
+      modify_input_files cannot both be set.");
+    }
+  let (loc_mins, best, second_best) = all_loc_and_glob_min(ising_model)?;
+  if human_readable{
+    println!("Brute Force algorithm found the following global minimum \
+      configuration:");
+    println!("{}",
+      best.iter()
+        .by_vals()
+        .map(|spin| if !spin {"-1"} else {"+1"})
+        .collect::<Vec<_>>()
+        .join(" ")
+    );
+    println!("Brute Force algorithm found the following lowest local \
+      minima configuration:");
+    println!("{}",
+      second_best.iter()
+        .by_vals()
+        .map(|spin| if !spin {"-1"} else {"+1"})
+        .collect::<Vec<_>>()
+        .join(" ")
+    );
+    println!("The following are the list of all local minima:");
+    for m in loc_mins.iter().filter(|m| **m != best){
+      println!("{}", m.iter()
+        .by_vals()
+        .map(|spin| if !spin {"-1"} else {"+1"})
+        .collect::<Vec<_>>()
+        .join(" ")
+      );
+      }
+    return Ok(());
+  }
+  if !modify_input_file{
+    println!("{}", bitvec_to_hex_string(&best));
+    println!("{}", bitvec_to_hex_string(&second_best));
+    for m in loc_mins.iter().filter(|m| **m != best){
+      println!("{}", bitvec_to_hex_string(&m));
+    }
+  }
+  if modify_input_file{
+    append_section_if_missing(
+      &input_file, "$ground_state_approx", &bitvec_to_hex_string(&best)
+    )?;
+    append_section_if_missing(
+      &input_file, "$local_min_approx", &bitvec_to_hex_string(&second_best)
+    )?;
+    let all_local_minima = loc_mins
+      .iter()
+      .filter(|m| **m != best)
+      .map(|m| bitvec_to_hex_string(m))
+      .collect::<Vec<_>>()
+      .join("\n");
+    append_section(&input_file, "$all_local_minima", &all_local_minima)?;
+  }
   Ok(())
 }
 
@@ -949,7 +1131,7 @@ fn from_checkpoint<I:Ising>(ising:&mut I, checkpoint_file_name:&PathBuf)
     let conf = hex_string_to_bitvec(&hex, ising.n_points())
       .with_context(|| "ising_io.rs: error converting hex string for current \
         configuration into ising configuration")?;
-    ising.set_spins(conf);
+    ising.set_spins(&conf);
     ising.init_cost();
     ensure!(
       find_section(&mut reader, "$rng_state")?,read_err("$rng_state")

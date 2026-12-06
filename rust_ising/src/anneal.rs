@@ -7,14 +7,54 @@ use std::path::PathBuf;
 
 /* other */
 use bitvec::prelude::*;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 
 const RECORD_EPS: f64 = 1e-9;
 const RECOMPUTE_INTERVAL: usize = 1 << 20;
+const BIAS:f64 = 0.1;
+pub const LOW_TEMP_BIAS:f64 = 1.0;
 
 pub struct CheckpointState{
   pub step:usize, pub max_steps:usize,
   pub temperature:f64, pub best_conf:BitVec, pub hit:usize
+}
+
+struct HighTempParts{ sum:f64, boundary:f64, avg_weight:f64 }
+pub struct LowTempParts{ pub center:f64, pub lower_bound:f64, 
+  pub upper_bound:f64}
+
+fn high_temp_parts<I:Ising, F:Fn(f64, f64)->f64 + Copy>(
+  ising: &mut I, ground_state : &BitVec, temperature:f64, 
+  weight_func :F,
+) -> HighTempParts {
+  let deg = ising.deg();
+  let n = ising.n_points();
+  let (mut sum, mut sum_w, mut w_count) = (0.0, 0.0, 0usize);
+  for node in 0..n{
+    let ground_state_cluster: BitVec = ising.neighbours(node)
+      .iter()
+      .map(|&nb| ground_state[nb])
+      .collect();
+    let ground_state_center = ground_state[node];
+    for cluster_index in 0..1usize<<deg{
+      let cluster = &cluster_index.view_bits::<LocalBits>()[..deg];
+      let (cost, w) = ising.cluster_cost_weighted(
+        temperature,
+        node,
+        cluster,
+        &ground_state_cluster,
+        ground_state_center,
+        weight_func);
+      sum += cost;
+      sum_w += w;
+      w_count += 1;
+    }
+  }
+  let (boundary, w_boundary) = ising.boundary_term_weighted(ground_state,
+    temperature, weight_func);
+  HighTempParts{
+    sum, boundary, avg_weight: (sum_w - w_boundary) / (w_count - n) as f64,
+  }
 }
 
 pub fn stationary_infinite_temperature_optimise<I:Ising>(
@@ -55,9 +95,45 @@ pub fn stationary_infinite_temperature_hit<I:Ising>(
   None
 }
 
-pub fn high_temp_theoretical_perturbation_naive<I:Ising>(
+pub fn high_temp_theoretical_rate<I:Ising>(
   ising: &mut I,
-  ground_state_opt: Option<&BitVec>,
+  ground_state: &BitVec,
+  temperature:f64) -> f64{
+  let mut sum = 0.0;
+  let deg = ising.deg();
+  for node in 0..ising.n_points(){
+    let ground_state_cluster: BitVec = ising.neighbours(node)
+      .iter()
+      .map(|&nb| ground_state[nb])
+      .collect();
+    let ground_state_center:bool = ground_state[node];
+    let mut node_sum = 0.0;
+    for cluster_index in 0 .. 1 << deg{
+      let cluster = &cluster_index.view_bits::<LocalBits>()[..ising.deg()];
+      node_sum += ising.cluster_cost(
+        temperature,
+        node, 
+        cluster,
+        &ground_state_cluster,
+        ground_state_center);
+    }
+    #[cfg(debug_assertions)]
+    println!("node:{} : sum = {}", node, node_sum);
+    sum += node_sum;
+  }
+  #[cfg(debug_assertions)]
+  println!("total sum:{}", sum);
+  let boundary=ising.boundary_term(&ground_state, temperature);
+  #[cfg(debug_assertions)]
+  println!("boundary term:{}", boundary);
+  let n = ising.n_points() as f64;
+  1.0-(-n).exp2()-(1.0-(1.0/n))*((-n-deg as f64-1.0).exp2()) * (sum + 
+    boundary)
+} 
+
+pub fn log_high_temp_theoretical_perturbation_naive<I:Ising>(
+  ising: &mut I,
+  ground_state: &BitVec,
   temperature: f64
   )->(bool, f64){
   /* since $N/2^{2N+1}$ is quite a tiny number, *
@@ -65,11 +141,11 @@ pub fn high_temp_theoretical_perturbation_naive<I:Ising>(
   let mut sum = 0.0;
   let mut sign = false;
   for node in 0..ising.n_points(){
-    let ground_state_cluster: Option<BitVec> = 
-      ground_state_opt.map(|gs| {
-        ising.neighbours(node).iter().map(|&nb| gs[nb]).collect()
-      });
-    let ground_state_center:Option<bool> = ground_state_opt.map(|gs| gs[node]);
+    let ground_state_cluster: BitVec = ising.neighbours(node)
+      .iter()
+      .map(|&nb| ground_state[nb])
+      .collect();
+    let ground_state_center:bool = ground_state_cluster[node];
     let mut node_sum = 0.0;
     for cluster_index in 0 .. 1<<ising.deg(){
       let cluster = &cluster_index.view_bits::<LocalBits>()[..ising.deg()]; 
@@ -77,7 +153,7 @@ pub fn high_temp_theoretical_perturbation_naive<I:Ising>(
         temperature,
         node,
         cluster,
-        ground_state_cluster.as_deref(),
+        &ground_state_cluster,
         ground_state_center);
     }
     #[cfg(debug_assertions)]
@@ -88,10 +164,12 @@ pub fn high_temp_theoretical_perturbation_naive<I:Ising>(
     sign = true;
     sum = -1.0 * sum;
   }
+  let n = ising.n_points() as f64;
+  let log2_corr = -(1.0/n).ln_1p() * std::f64::consts::LOG2_E;
   (
     sign,
     sum.log2()-((ising.n_points() + 1+ising.deg()) as f64) +
-      (ising.n_points() as f64).log2()
+      n.log2() + log2_corr
   )
 }
 
@@ -175,34 +253,17 @@ pub fn stationary_finite_temperature_hit<I:Ising>(
   None
 }
 
-pub fn approx_num_steps_for_percent<I:Ising>(
-  ising:&mut I,
+pub fn approx_num_steps_for_percent(
   percent:f64,
-  temperature_opt:Option<f64>,
   perturbation_opt:Option<f64>,
-  local_min_approx_opt:Option<&BitVec>,
   ) -> Result<usize> {
   let perturbation = match perturbation_opt{
     Some(p) => { p },
     None => {
-      match temperature_opt {
-        None => {
-          bail!("anneal.rs: neither perturbation nor temperature provided \
-            to approx_num_steps. Cannot compute without at least one of \
-            these being present.");
-        },
-        Some (temperature) => {
-          let local_min_approx = local_min_approx_opt.context("cannot compute \
-            low temperature perturbation for approx_num_steps_for_percent \
-            without a local minimum provided")?;
-          eprintln!("anneal.rs warning: using low temperature perturbation \
-            to compute approximate number of steps needed to attain \
-            perturbation.");
-            ising.low_temp_pert(local_min_approx, temperature)
-          }
+        bail!("anneal.rs: approx_num_steps_for_percent without precomputing \
+          perturbation not implemented yet");
         }
-      }
-    };
+      };
     if percent >= 1.0 || percent <= 0.0 {
       bail!(format!("anneal.rs: percentage {percent} outside (0,1)"));
     }
@@ -250,9 +311,10 @@ pub fn approx_num_steps_for_percent_log_perturbation<I:Ising>(
       Some(temperature) => {
         println!("anneal.rs warning: approx_num_steps_for_percent \
           with no given perturbation uses the high temperature perturbation.");
-      (sign, log_2_perturbation)= high_temp_theoretical_perturbation_naive(
+      (sign, log_2_perturbation)= log_high_temp_theoretical_perturbation_naive(
       ising,
-      ground_state_opt,
+      ground_state_opt.expect("anneal.rs: ground state required if no given \
+        perturbation"),
       temperature);
       }
     }
@@ -283,49 +345,42 @@ pub fn approx_num_steps_for_percent_log_perturbation<I:Ising>(
   Ok(t as usize)
 }
 
+fn blend_gap(g_high: f64, g_low: f64, temp: f64, e_high: f64, d_low: f64,
+  high_bias:f64) -> f64 {
+  if !g_high.is_finite() { return g_low; }
+  if !g_low.is_finite() { return g_high; }
+  let ln_abs = |g: f64| g.abs().max(f64::MIN_POSITIVE).ln();
+  let z = ln_abs(g_high) + 2.0 * (e_high / temp).ln() - ln_abs(g_low) + 
+    d_low / temp - high_bias.ln();
+  let w_low = 1.0 / (1.0 + (-z).exp());
+  if w_low == 0.0 { g_high } else if w_low == 1.0 { g_low }
+  else { (1.0 - w_low) * g_high + w_low * g_low }
+}
+
 pub fn asymptotic_matching<I:Ising>(
   ising: &mut I,
-  local_min_approx:&BitVec,
+  second_local_min: &BitVec,
+  local_minima:&[BitVec],
   ground_state: &BitVec,
   temperature: f64,
-  ) -> f64{
-  let mut sum = 0.0;
-  let high_temp_weight_func = |energy:f64, temp:f64| 
-      (-energy.abs()/(temp * temp)).exp();
-  let low_temp_weight_func = |energy:f64, temperature:f64| 
-    1.0-high_temp_weight_func(energy, temperature);
-  for node in 0..ising.n_points(){
-    let ground_state_cluster:BitVec;
-    let ground_state_cluster_opt: Option<&Bits>;
-    let ground_state_center:Option<bool>;
-    let neighbours = ising.neighbours(node);
-      ground_state_cluster = (0..neighbours.len())
-        .map(|i| ground_state[neighbours[i]])
-        .collect();
-      ground_state_cluster_opt = Some(ground_state_cluster.as_bitslice());
-      ground_state_center = Some(ground_state[node]);
-    let mut node_sum = 0.0;
-      for cluster_index in 0 .. 1<<ising.deg(){
-        let cluster = &cluster_index.view_bits::<LocalBits>()[..ising.deg()]; 
-        node_sum += ising.cluster_cost_weighted(
-          temperature,
-          node,
-          cluster,
-          ground_state_cluster_opt,
-          ground_state_center,
-          high_temp_weight_func);
-      }
-      #[cfg(debug_assertions)]
-      println!("node: {}: sum = {}", node, node_sum);
-      sum += node_sum;
-    }
-  if sum < 0.0{
-    sum = -1.0 * sum;
-  }
-  let low_temp_contrib = ising.low_temp_pert_weighted(local_min_approx,
-    temperature,
-    low_temp_weight_func);
-  let high_temp_contrib = (sum*ising.n_points() as f64) / ((ising.n_points() + 
-      1 + ising.deg()) as f64).exp2();
-  1.0 + high_temp_contrib - low_temp_contrib
+  ) -> Result<f64>{
+  let p = high_temp_parts(ising, ground_state, temperature, 
+    |_, _| 1.0f64);
+  let n = ising.n_points() as f64;
+  let deg = ising.deg() as f64;
+  let low_temp_contrib = ising.low_temp_pert(
+    ground_state,
+    local_minima,
+    temperature)?.center;
+  let high_temp_contrib = (-n).exp2() * p.avg_weight + 
+    (1.0 - 1.0/n) * (-(n+deg+1.0)).exp2() * (p.sum + p.boundary);
+  ising.set_spins(ground_state);
+  let e_high = (0..ising.n_points())
+    .map(|r| ising.cost_diff(r).abs())
+    .fold(0.0, f64::max);
+  let d_low = ising.config_cost(second_local_min) - 
+    ising.config_cost(ground_state);
+  Ok(blend_gap(high_temp_contrib, low_temp_contrib, temperature, e_high, d_low,
+    BIAS))
 }
+

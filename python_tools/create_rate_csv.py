@@ -64,7 +64,7 @@ def asymptotic_match(T):
       capture_output=True, text=True, check=True,
     )
     line = [l for l in result.stdout.splitlines() if l.strip()][-1]
-    return 1.0-float(line.split(",")[0])
+    return float(line.split(",")[0])
   except (subprocess.CalledProcessError, ValueError, IndexError) as e:
     print(f"FAILED asymptotic-match T={T:.1g}: {e}")
     return float("nan")
@@ -92,11 +92,7 @@ def high_conv(T, n_points=36):
       capture_output=True, text=True, check=True,
     )
     line = [l for l in result.stdout.splitlines() if l.strip()][-1]
-    log2_pert, sign = [s.strip() for s in line.split(",")[:2]]
-    pert = 2.0 ** float(log2_pert)
-    base = 2.0 ** -n_points
-    p = base + pert if sign == "-" else base - pert
-    return p if p > 0 else float("nan")
+    return (1.0 - float(line.split(",")[0]))
   except (subprocess.CalledProcessError, ValueError, IndexError) as e:
     print(f"FAILED high-conv T={T!r}: {e}")
     return float("nan")

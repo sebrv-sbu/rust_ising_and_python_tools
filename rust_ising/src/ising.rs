@@ -1,8 +1,13 @@
-use std::env;
-include!(concat!(env!("OUT_DIR"),"/dim.rs"));
-include!(concat!(env!("OUT_DIR"),"/weights.rs"));
+/* our imports */
+use crate::cluster_weights::*;
+use crate::anneal::*;
+use crate::loc_and_glob_min_searcher::*;
+
+/* rand */
 use rand::{SeedableRng, RngExt};
 use rand_pcg::Pcg64Mcg;
+
+/* other */
 use bitvec::prelude::*;
 use anyhow::Result;
 
@@ -26,7 +31,7 @@ pub trait Ising{
   fn cost(&self) -> f64;
   fn deg(&self) -> usize;
   fn set_edges(&mut self, weights:Vec<f64>);
-  fn set_spins(&mut self, spins:BitVec);
+  fn set_spins(&mut self, spins:&Bits);
   fn set_rng(&mut self, rng: Pcg64Mcg);
   fn get_size(&self, i:usize) -> usize;
   fn get_sizes(&self) -> &[usize];
@@ -101,41 +106,41 @@ pub trait Ising{
     temperature:f64,
     center:usize,
     cluster: &Bits, 
-    ground_opt: Option<&Bits>,
-    ground_center_opt:Option<bool>,
+    ground: &Bits,
+    ground_center_bit:bool,
     weight_func:F
-    )
-    -> f64 {
-    let m:usize;
-    let ground_center_bit = ground_center_opt.unwrap_or(false);
-    if let Some(ground) = ground_opt{
-      m = cluster.iter()
-        .by_vals()
-        .zip(ground.iter().by_vals())
-        .fold(0, |omega, (clust_bit, ground_bit)|
-          omega + (clust_bit ^ ground_bit) as usize
-        );
-    } else {
-      m = cluster.iter()
-        .by_vals()
-        .fold(0, |omega, clust_bit| omega + clust_bit as usize);
-    }
+    ) -> (f64,f64) {
+    let m = cluster.iter()
+      .by_vals()
+      .zip(ground.iter().by_vals())
+      .fold(0, |omega, (clust_bit, ground_bit)|
+        omega + (clust_bit ^ ground_bit) as usize
+      );
+
     let cluster_weight = integral_weight(m)
-      .expect("ising.rs error: m is out of range");
+      .expect("ising.rs: integral weight lookup failed");
+    #[cfg(debug_assertions)]
+    println!("integral_weight: {}", cluster_weight);
 
     let energy_diff = self.cluster_cost_diff(&cluster, center, 
       ground_center_bit);
-    let sign = if energy_diff > 0.0 { -1.0 } else { 1.0 };
-    sign * cluster_weight * weight_func(energy_diff, temperature) * 
-      (1.0 - (- energy_diff.abs() / temperature).exp())
-  }
+    let sign = if energy_diff > 0.0 { 1.0 } else { -1.0 };
+    #[cfg(debug_assertions)]
+    println!("sign: {}", sign);
+
+    let boltz = -(-energy_diff.abs() / temperature).exp_m1();
+    let w = weight_func(energy_diff, temperature);
+    #[cfg(debug_assertions)]
+    println!("cluster_cost: {}", sign * cluster_weight * w * boltz);
+    (sign * cluster_weight * w * boltz, w)
+    }
 
   fn cluster_cost(&mut self, 
     temperature: f64,
     center:usize,
     cluster: &Bits,
-    ground_opt: Option<&Bits>,
-    ground_center_opt:Option<bool>) -> f64{
+    ground_opt: &Bits,
+    ground_center_opt:bool) -> f64{
     self.cluster_cost_weighted(
       temperature,
       center,
@@ -143,21 +148,38 @@ pub trait Ising{
       ground_opt,
       ground_center_opt,
       |_, _| 1.0f64,
-    )
+    ).0
   }
-  fn low_temp_pert_weighted<F: Fn(f64, f64) -> f64>(
+  fn low_temp_pert(
     &mut self,
-    local_min_approx:&BitVec, 
-    temperature:f64,
-    weight_func:F
-    )->f64{
-    self.set_spins(local_min_approx.clone());
-    (0..self.n_points()).map(|v| (-self.cost_diff(v).abs() / temperature).exp()
-      * weight_func(self.cost_diff(v), temperature))
-      .sum::<f64>() / self.n_points() as f64
-  }
-  fn low_temp_pert(&mut self, local_min_approx:&BitVec, temperature:f64) -> f64{
-    self.low_temp_pert_weighted(local_min_approx, temperature, |_,_| 1.0f64)
+    global_minima:&BitVec,
+    local_min_approx:&[BitVec],
+    temperature:f64
+    )->Result<LowTempParts>{
+    let mut minima = Vec::with_capacity(local_min_approx.len()+1);
+    minima.push(global_minima.clone());
+    minima.extend_from_slice(local_min_approx);
+    let mut lower_bound = f64::INFINITY;
+    let mut upper_bound = f64::NEG_INFINITY;
+    let mut center = f64::INFINITY;
+    let mut basins = Basins::new(global_minima);
+    for m in local_min_approx{
+      basins.id_of(m);
+    }
+    for (i, m_i) in minima.iter().enumerate().skip(1){
+      let q = q_row(self, m_i, temperature, &mut basins);
+      let q_i0 = *q.get(&0).unwrap_or(&0.0);
+      let q_ii = *q.get(&i).unwrap_or(&0.0);
+      let q_other:f64 = q.iter()
+        .filter(|&(&j, _)| j!= 0 && j != i)
+        .map(|(_, &value)| value)
+        .sum();
+      let a = -q_i0-q_ii;
+      center=center.min(a);
+      lower_bound=lower_bound.min(a-q_other);
+      upper_bound=upper_bound.max(a+q_other).min(0.0);
+    }
+    Ok(LowTempParts{center, lower_bound, upper_bound})
   }
   fn reinitialize(&mut self){
     self.init_spins();
@@ -165,13 +187,42 @@ pub trait Ising{
   }
   fn config_cost(&mut self, conf: &BitVec) -> f64{
     let old = self.config_to_bitvec();
-    self.set_spins(conf.clone());
+    self.set_spins(&conf);
     self.init_cost();
     let cost = self.cost();
-    self.set_spins(old);
+    self.set_spins(&old);
     self.init_cost();
     cost
   }
+  fn boundary_term_weighted<F:Fn(f64, f64) -> f64>(
+    &mut self, ground_state: &Bits, 
+    temperature:f64,
+    weight_func:F
+  ) -> (f64, f64){
+    let n = self.n_points();
+    let d = self.dim();
+    let psi_0: f64 = (1..=n)
+      .map(|k| ((k as f64).exp2() - 1.0) / k as f64)
+      .sum();
+    self.set_spins(ground_state);
+    let mut field = 0.0;
+    let mut w_sum = 0.0;
+    for r in 0..n{
+        let h_r = self.cost_diff(r);
+        let boltz = -(-h_r.abs()*(1.0/temperature)).exp_m1();
+        let weight = weight_func(h_r, temperature);
+        w_sum += weight;
+        field += weight * boltz;
+    }
+    (-psi_0 * field * (2.0 * (d as f64) - (n as f64)).exp2(), w_sum)
+  }
+  fn boundary_term(&mut self, ground_state: &Bits, temperature: f64) -> f64{
+    self.boundary_term_weighted(
+      ground_state,
+      temperature,
+      |_, _| 1.0f64,
+    ).0
+    }
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -352,7 +403,7 @@ impl IsingPacked{
   fn get_magnetic_field(&self, v:usize) -> f64{
     self.weights_and_spin_states.vertex_mag(v)
   }
-  fn set_spins_packed(&mut self, conf:&BitSlice){
+  fn set_spins_packed(&mut self, conf:&Bits){
     debug_assert_eq!(conf.len(), self.n_points);
     for (node, spin) in conf.iter().by_vals().enumerate(){
       self.weights_and_spin_states.set_spin_weight_and_spin_states(node, spin)
@@ -576,8 +627,9 @@ impl IsingDisjoint {
       .map(|_| self.random_number_generator.random_bool(0.5))
       .collect();
   }
-  fn set_spins_disjoint(&mut self, spins: BitVec){
-    self.spins = spins;
+  fn set_spins_disjoint(&mut self, spins: &Bits){
+    debug_assert_eq!(spins.len(), self.spins.len());
+    self.spins.clone_from_bitslice(spins);
   }
 
   fn cost_diff_disjoint(&self, node:usize) -> f64{
@@ -616,14 +668,6 @@ impl IsingDisjoint {
   }
  }
 
-const fn integral_weight(m:usize) -> Option<f64>{
-   if m > 2*D+1{
-     None
-   } else {
-    Some(INTEGRAL_WEIGHTS[m])
-   }
-}
-
 impl Ising for IsingDisjoint {
   #[inline]
   fn n_points(&self) -> usize { self.n_points }
@@ -650,7 +694,7 @@ impl Ising for IsingDisjoint {
   #[inline]
   fn set_edges(&mut self, weights:Vec<f64>){ self.set_edges_disjoint(weights); }
   #[inline]
-  fn set_spins(&mut self, spins:BitVec){ self.set_spins_disjoint(spins); }
+  fn set_spins(&mut self, spins:&Bits){ self.set_spins_disjoint(spins); }
   #[inline]
   fn set_starting_configs(
     &mut self,
@@ -707,7 +751,7 @@ impl Ising for IsingPacked {
     self.set_edges_packed(weights).unwrap();
   }
   #[inline]
-  fn set_spins(&mut self, spins:BitVec){ self.set_spins_packed(&spins); }
+  fn set_spins(&mut self, spins:&Bits){ self.set_spins_packed(spins); }
   #[inline]
   fn set_starting_configs(&mut self,
     starting_configs:Option<Vec<StartingConfig>>
